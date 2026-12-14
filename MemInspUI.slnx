@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="MemInspUI/MemInspUI.vcxproj" Id="33602faf-397f-456f-a187-2e538fb3f7e8" />
+</Solution>
