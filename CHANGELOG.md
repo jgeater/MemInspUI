@@ -16,6 +16,15 @@ Entries are grouped by development date, not published releases. Exact feature-t
 - Neutralized spreadsheet formula prefixes in exported CSV text fields, including formulas after leading whitespace/control characters. Potentially dangerous cells receive a leading apostrophe, which may be visible in non-spreadsheet readers. Numeric memory measurements remain unchanged. Verified with 21 exact-output native regression cases and a successful project build; updated the security review with remediation status.
 - Corrected unreadable inspection-source radio-button and group captions in dark mode by using palette-aware rendering.
 - Increased the contrast of disabled control text in dark mode.
+- `ReadModules` no longer aborts an in-progress observation session when `EnumProcessModulesEx` hits a transient (non-exit) failure. Previously that path threw an uncaught error instead of following the same "mark the sample incomplete and keep going" rule used by the function's other module-read failures, which could silently discard an entire long-running observation's accumulated peak data.
+- `ReadModules` now retries `GetModuleFileNameExW` and `GetModuleInformation` a few times (with a brief pause) when they fail with `ERROR_INVALID_HANDLE` or `ERROR_PARTIAL_COPY` on a module that is still present in the enumerated list. This recovers module name/size/resident-byte details that were previously lost to the common race where a module unloads in the short window between enumeration and the per-module read, reducing spurious "Windows error 6" warnings and `Unavailable (see warnings)` module entries on otherwise-healthy, still-running processes.
+
+### Changed
+
+- Consolidated three duplicated injected/hotpatch resident-byte aggregation loops (initial snapshot, each observation sample, and final report summary) into one shared helper to remove copy/paste drift risk.
+- Consolidated two duplicated font-creation blocks (initial appearance setup and DPI-change handling) into one shared helper.
+- Named the layout breakpoints and chained vertical-offset constants used in `LayoutControls` instead of leaving them as unexplained inline literals, to make the control positioning easier to review and adjust safely.
+- Restored partial totals for **All current-user processes (snapshot)**: valid measurements from accessible processes are now retained when another process has unavailable module-level data, instead of causing the affected aggregate cards to show `Unavailable`.
 
 ### Documentation
 

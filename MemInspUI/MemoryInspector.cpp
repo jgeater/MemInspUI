@@ -29,6 +29,7 @@
 namespace
 {
 #ifdef MEMINSPUI_EMBEDDED
+    // Bridge state used when the GUI invokes the inspector in-process for each aggregate target.
     struct EmbeddedMeasurements
     {
         std::array<std::optional<std::uint64_t>, 11> values{};
@@ -210,6 +211,7 @@ namespace
         return separator == std::wstring::npos ? path : path.substr(separator + 1);
     }
 
+    // Compare directory boundaries as well as prefixes so e.g. C:\\Windows-old is not inside C:\\Windows.
     bool IsWithin(const std::wstring& path, std::wstring directory)
     {
         while (!directory.empty() && (directory.back() == L'\\' || directory.back() == L'/'))
@@ -232,6 +234,7 @@ namespace
     // Convert NT-style module paths to DOS paths where possible so file APIs can resolve metadata.
     std::wstring NormalizeModulePathForFileApis(const std::wstring& path, const std::wstring& windowsDirectory)
     {
+        // Module enumeration may return NT device paths; convert known forms before querying file metadata.
         if (path.empty())
             return path;
         if (StartsWithInsensitive(path, L"\\\\?\\"))
@@ -454,6 +457,7 @@ namespace
     // 2) Remaining modules are evaluated by Rule A/B/C and flagged as potentially injected.
     void Classify(Module& module, const std::wstring& windows, const std::wstring& application)
     {
+        // Classification is heuristic metadata, not proof of injection or Microsoft authorship.
         const auto name = Lower(module.name);
         const auto path = Lower(module.path);
         const bool withinWindows = !module.path.empty() && IsWithin(module.path, windows);
@@ -539,6 +543,8 @@ namespace
     std::vector<Module> ReadModules(HANDLE process, unsigned architecture, const std::wstring& windows,
         const std::wstring& application, std::vector<std::wstring>& warnings, bool& incomplete)
     {
+        // A changing module list can cause transient read failures; mark the sample incomplete
+        // and let observation mode decide whether to retain the previous complete snapshot.
         incomplete = false;
         bool waitedForExit = false;
         const auto checkReadFailure = [&](DWORD error)
@@ -549,9 +555,19 @@ namespace
             if (timeout) waitedForExit = true;
             RequireRunning(process, timeout);
         };
+        // A module can be unloaded by the target in the brief window between enumerating its
+        // handle and reading its details, which surfaces as ERROR_INVALID_HANDLE/PARTIAL_COPY on
+        // an otherwise-healthy, still-running process. A couple of immediate retries recovers
+        // from that race without masking a handle that is genuinely gone for good.
+        constexpr int kModuleReadRetryAttempts = 3;
+        const auto isTransientModuleReadError = [](DWORD error)
+        {
+            return error == ERROR_INVALID_HANDLE || error == ERROR_PARTIAL_COPY;
+        };
         std::vector<HMODULE> handles(128);
         DWORD needed = 0;
         bool complete = false;
+        bool enumerationFailed = false;
         // Module lists can change while enumerating, so retry with resized buffers until stable.
         for (int attempt = 0; attempt < 8; ++attempt)
         {
@@ -559,9 +575,16 @@ namespace
             if (!EnumProcessModulesEx(process, handles.data(), capacity, &needed,
                 architecture == 32 ? LIST_MODULES_32BIT : LIST_MODULES_64BIT))
             {
+                // Follow the same "mark incomplete, don't throw" contract as the per-module
+                // read failures below: checkReadFailure() still throws TargetExited if the
+                // process has actually exited, but a transient failure on a still-running
+                // process must not abort an in-progress observation session (it previously
+                // did, via an unconditional Fail() here, discarding any accumulated peak data).
                 const DWORD error = GetLastError();
                 checkReadFailure(error);
-                Fail(L"EnumProcessModulesEx", error);
+                warnings.push_back(ErrorText(L"EnumProcessModulesEx", error));
+                enumerationFailed = true;
+                break;
             }
             if (needed <= capacity)
             {
@@ -571,6 +594,8 @@ namespace
             }
             handles.resize(needed / sizeof(HMODULE) + 32);
         }
+        if (enumerationFailed)
+            return {};
         if (!complete)
             throw std::runtime_error("The loaded module list did not stabilize after eight attempts.");
         SYSTEM_INFO system{};
@@ -582,13 +607,20 @@ namespace
             Module module;
             module.base = reinterpret_cast<std::uintptr_t>(handle);
             std::vector<wchar_t> path(32768);
-            const DWORD length = GetModuleFileNameExW(process, handle, path.data(),
-                static_cast<DWORD>(path.size()));
+            DWORD length = 0;
+            DWORD nameError = ERROR_SUCCESS;
+            for (int moduleAttempt = 0; moduleAttempt < kModuleReadRetryAttempts; ++moduleAttempt)
+            {
+                length = GetModuleFileNameExW(process, handle, path.data(), static_cast<DWORD>(path.size()));
+                if (length && length < path.size()) { nameError = ERROR_SUCCESS; break; }
+                nameError = length ? ERROR_INSUFFICIENT_BUFFER : GetLastError();
+                if (!isTransientModuleReadError(nameError) || moduleAttempt + 1 >= kModuleReadRetryAttempts) break;
+                Sleep(5);
+            }
             if (!length || length >= path.size())
             {
-                const DWORD error = length ? ERROR_INSUFFICIENT_BUFFER : GetLastError();
-                checkReadFailure(error);
-                warnings.push_back(ErrorText(L"GetModuleFileNameExW", error) + L" Base: " +
+                checkReadFailure(nameError);
+                warnings.push_back(ErrorText(L"GetModuleFileNameExW", nameError) + L" Base: " +
                     std::to_wstring(module.base));
                 module.name = L"Unavailable";
             }
@@ -599,11 +631,20 @@ namespace
                 module.version = ReadVersion(module.path, windows, architecture, warnings);
             }
             MODULEINFO info{};
-            if (!GetModuleInformation(process, handle, &info, sizeof(info)))
+            DWORD infoError = ERROR_SUCCESS;
+            bool infoOk = false;
+            for (int moduleAttempt = 0; moduleAttempt < kModuleReadRetryAttempts; ++moduleAttempt)
             {
-                const DWORD error = GetLastError();
-                checkReadFailure(error);
-                warnings.push_back(module.name + L": " + ErrorText(L"GetModuleInformation", error));
+                infoOk = GetModuleInformation(process, handle, &info, sizeof(info)) != FALSE;
+                if (infoOk) break;
+                infoError = GetLastError();
+                if (!isTransientModuleReadError(infoError) || moduleAttempt + 1 >= kModuleReadRetryAttempts) break;
+                Sleep(5);
+            }
+            if (!infoOk)
+            {
+                checkReadFailure(infoError);
+                warnings.push_back(module.name + L": " + ErrorText(L"GetModuleInformation", infoError));
             }
             else
             {
@@ -639,6 +680,7 @@ namespace
 
     Identity ReadIdentity(HANDLE process)
     {
+        // Require an exact user-SID match before collecting process details; elevation level may differ.
         HANDLE rawToken = nullptr;
         if (!OpenProcessToken(process, TOKEN_QUERY, &rawToken))
             Fail(L"OpenProcessToken(target)");
@@ -694,6 +736,7 @@ namespace
 
     AddressSpace ReadAddressSpace(HANDLE process, unsigned architecture)
     {
+        // Walk virtual regions to sum committed/reserved bytes, stopping at the target's address-space limit.
         AddressSpace result;
         std::uintptr_t address = 0;
         for (;;)
@@ -746,6 +789,7 @@ namespace
 
     std::wstring CsvField(const std::wstring& text)
     {
+        // Escape CSV syntax and prefix spreadsheet formula-like text; numeric report columns bypass this helper.
         const auto first = std::find_if_not(text.begin(), text.end(), [](wchar_t c)
         {
             return c <= L' ' || std::iswspace(c) || c == L'\uFEFF';
@@ -808,6 +852,7 @@ namespace
         }
     }
 
+    // Write UTF-8 reports with a BOM; CREATE_NEW protects non-overwrite exports from name collisions.
     bool WriteExport(const std::wstring& path, const std::wstring& text, bool overwrite)
     {
         Handle file(CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
@@ -824,10 +869,53 @@ namespace
             Fail(L"FlushFileBuffers");
         return true;
     }
+
+    // Resident-byte total for one module category (injected/hotpatched) across a module list.
+    // "available" is false if any contributing module's resident-byte sample could not be read
+    // (so the total is a lower bound, not an exact figure); "present" is true if at least one
+    // module in this list belongs to the category at all.
+    struct ResidentCategoryTotal
+    {
+        std::uint64_t bytes = 0;
+        bool available = true;
+        bool present = false;
+    };
+
+    // Shared by the initial snapshot, each observation sample, and the final report summary so
+    // the injected/hotpatch resident-byte accounting logic exists in exactly one place.
+    void AddToResidentCategoryTotal(ResidentCategoryTotal& total, const Module& module)
+    {
+        total.present = true;
+        if (module.residentBytes)
+            total.bytes += *module.residentBytes;
+        else
+            total.available = false;
+    }
+
+    struct InjectedHotpatchResidentTotals
+    {
+        ResidentCategoryTotal injected;
+        ResidentCategoryTotal hotpatch;
+    };
+
+    InjectedHotpatchResidentTotals SumInjectedAndHotpatchResidentBytes(const std::vector<Module>& modules)
+    {
+        InjectedHotpatchResidentTotals totals;
+        for (const auto& module : modules)
+        {
+            if (!module.reasons.empty())
+                AddToResidentCategoryTotal(totals.injected, module);
+            if (module.hotpatch)
+                AddToResidentCategoryTotal(totals.hotpatch, module);
+        }
+        return totals;
+    }
 }
 
 int wmain(int argc, wchar_t* argv[])
 {
+    // Collection pipeline: validate options and target identity, sample process/modules,
+    // build the text/CSV reports, and stage then commit the exports.
     try
     {
         if (argc == 2 && (OptionEquals(argv[1], L"--help") || OptionEquals(argv[1], L"/?")))
@@ -874,6 +962,7 @@ int wmain(int argc, wchar_t* argv[])
             Fail(L"OpenProcess (target must be running and accessible to this user)");
         RequireRunning(target.value);
 #ifdef MEMINSPUI_EMBEDDED
+        // Aggregate discovery records process start times so a reused PID is not mistaken for its original target.
         if (embeddedExpectedCreationTime)
         {
             FILETIME created{}, exited{}, kernel{}, user{};
@@ -883,6 +972,7 @@ int wmain(int argc, wchar_t* argv[])
                 throw std::runtime_error("The process ID was reused after enumeration.");
         }
 #endif
+        // Confirm the target belongs to this user and that its architecture is readable by this build.
         const Identity identity = ReadIdentity(target.value);
         const unsigned architecture = ProcessArchitecture(target.value);
         if (architecture > sizeof(void*) * 8)
@@ -948,27 +1038,11 @@ int wmain(int argc, wchar_t* argv[])
         if (initialModulesIncomplete)
             warnings.push_back(L"The initial module snapshot is incomplete; some module details are unavailable.");
 
-        std::uint64_t injectedPeakResidentBytes = 0;
-        std::uint64_t hotpatchPeakResidentBytes = 0;
-        bool injectedPeakResidentAvailable = true;
-        bool hotpatchPeakResidentAvailable = true;
-        for (const auto& module : modules)
-        {
-            if (!module.reasons.empty())
-            {
-                if (module.residentBytes)
-                    injectedPeakResidentBytes += *module.residentBytes;
-                else
-                    injectedPeakResidentAvailable = false;
-            }
-            if (module.hotpatch)
-            {
-                if (module.residentBytes)
-                    hotpatchPeakResidentBytes += *module.residentBytes;
-                else
-                    hotpatchPeakResidentAvailable = false;
-            }
-        }
+        const auto initialResidentTotals = SumInjectedAndHotpatchResidentBytes(modules);
+        std::uint64_t injectedPeakResidentBytes = initialResidentTotals.injected.bytes;
+        std::uint64_t hotpatchPeakResidentBytes = initialResidentTotals.hotpatch.bytes;
+        bool injectedPeakResidentAvailable = initialResidentTotals.injected.available;
+        bool hotpatchPeakResidentAvailable = initialResidentTotals.hotpatch.available;
 
         bool targetExited = false;
         bool observationTimedOut = false;
@@ -1015,6 +1089,7 @@ int wmain(int argc, wchar_t* argv[])
                     warnings.push_back(L"The target process exited during observation. The last available module snapshot is shown.");
                     break;
                 }
+                // Keep the last complete observation instead of replacing it with partial module data.
                 if (incomplete)
                 {
                     if (!incompleteObservationReported)
@@ -1043,34 +1118,16 @@ int wmain(int argc, wchar_t* argv[])
                 }
                 modules = std::move(observed);
 
-                std::uint64_t sampleInjectedResidentBytes = 0;
-                std::uint64_t sampleHotpatchResidentBytes = 0;
-                bool sampleInjectedAvailable = true;
-                bool sampleHotpatchAvailable = true;
-                for (const auto& module : modules)
-                {
-                    if (!module.reasons.empty())
-                    {
-                        if (module.residentBytes)
-                            sampleInjectedResidentBytes += *module.residentBytes;
-                        else
-                            sampleInjectedAvailable = false;
-                    }
-                    if (module.hotpatch)
-                    {
-                        if (module.residentBytes)
-                            sampleHotpatchResidentBytes += *module.residentBytes;
-                        else
-                            sampleHotpatchAvailable = false;
-                    }
-                }
-                if (sampleInjectedAvailable && sampleInjectedResidentBytes > injectedPeakResidentBytes)
-                    injectedPeakResidentBytes = sampleInjectedResidentBytes;
-                if (sampleHotpatchAvailable && sampleHotpatchResidentBytes > hotpatchPeakResidentBytes)
-                    hotpatchPeakResidentBytes = sampleHotpatchResidentBytes;
-                if (!sampleInjectedAvailable)
+                const auto sampleResidentTotals = SumInjectedAndHotpatchResidentBytes(modules);
+                if (sampleResidentTotals.injected.available &&
+                    sampleResidentTotals.injected.bytes > injectedPeakResidentBytes)
+                    injectedPeakResidentBytes = sampleResidentTotals.injected.bytes;
+                if (sampleResidentTotals.hotpatch.available &&
+                    sampleResidentTotals.hotpatch.bytes > hotpatchPeakResidentBytes)
+                    hotpatchPeakResidentBytes = sampleResidentTotals.hotpatch.bytes;
+                if (!sampleResidentTotals.injected.available)
                     injectedPeakResidentAvailable = false;
-                if (!sampleHotpatchAvailable)
+                if (!sampleResidentTotals.hotpatch.available)
                     hotpatchPeakResidentAvailable = false;
 
                 ++observationSampleCount;
@@ -1082,6 +1139,7 @@ int wmain(int argc, wchar_t* argv[])
         {
             RequireRunning(target.value);
         }
+        // Summarize the final complete module snapshot; observation peaks were accumulated separately.
         const auto microsoftCount = std::count_if(modules.begin(), modules.end(),
             [](const Module& module) { return module.microsoft; });
         const auto injectedCount = std::count_if(modules.begin(), modules.end(),
@@ -1089,31 +1147,13 @@ int wmain(int argc, wchar_t* argv[])
         const auto hotpatchCount = std::count_if(modules.begin(), modules.end(),
             [](const Module& module) { return module.hotpatch; });
 
-        std::uint64_t injectedResidentBytes = 0;
-        std::uint64_t hotpatchResidentBytes = 0;
-        bool injectedResidentAvailable = true;
-        bool hotpatchResidentAvailable = true;
-        bool hasInjected = false;
-        bool hasHotpatch = false;
-        for (const auto& module : modules)
-        {
-            if (!module.reasons.empty())
-            {
-                hasInjected = true;
-                if (module.residentBytes)
-                    injectedResidentBytes += *module.residentBytes;
-                else
-                    injectedResidentAvailable = false;
-            }
-            if (module.hotpatch)
-            {
-                hasHotpatch = true;
-                if (module.residentBytes)
-                    hotpatchResidentBytes += *module.residentBytes;
-                else
-                    hotpatchResidentAvailable = false;
-            }
-        }
+        const auto finalResidentTotals = SumInjectedAndHotpatchResidentBytes(modules);
+        const std::uint64_t injectedResidentBytes = finalResidentTotals.injected.bytes;
+        const std::uint64_t hotpatchResidentBytes = finalResidentTotals.hotpatch.bytes;
+        const bool injectedResidentAvailable = finalResidentTotals.injected.available;
+        const bool hotpatchResidentAvailable = finalResidentTotals.hotpatch.available;
+        const bool hasInjected = finalResidentTotals.injected.present;
+        const bool hasHotpatch = finalResidentTotals.hotpatch.present;
 
         SYSTEMTIME now{};
         GetLocalTime(&now);
@@ -1125,6 +1165,7 @@ int wmain(int argc, wchar_t* argv[])
         const std::wstring osVersion = osName + L" " + std::to_wstring(os.dwMajorVersion) + L"." +
             std::to_wstring(os.dwMinorVersion) + L" (Build " + std::to_wstring(os.dwBuildNumber) + L")";
         const std::wstring account = identity.domain.empty() ? identity.user : identity.domain + L"\\" + identity.user;
+        // Keep report values locale-independent so parsers and the GUI summary see stable decimal formatting.
         std::wostringstream report;
         report.imbue(std::locale::classic());
         report << L"Memory Inspector\nCaptured (local time): " << timestamp
@@ -1229,6 +1270,7 @@ int wmain(int argc, wchar_t* argv[])
         for (const auto& warning : warnings) report << warning << L"\n";
         const std::wstring text = report.str();
         PrintConsole(text);
+        // Text metadata uses CsvField; numeric and boolean columns remain plain typed values.
         std::wostringstream csv;
         csv.imbue(std::locale::classic());
         csv << L"ModuleName,SizeMB,ResidentWorkingSetMB,PeakResidentWorkingSetMB,Company,Version,Product,Path,WindowsHotpatch,SuspectedInjected\r\n";
@@ -1349,6 +1391,7 @@ int wmain(int argc, wchar_t* argv[])
 }
 
 #ifdef MEMINSPUI_EMBEDDED
+// Discover matching processes, invoke the normal collector for each PID, and combine measurements.
 int RunProcessNameSnapshots(const std::wstring& requestedName, bool allCurrentUser = false)
 {
     try
@@ -1374,8 +1417,10 @@ int RunProcessNameSnapshots(const std::wstring& requestedName, bool allCurrentUs
         struct Candidate { DWORD pid; std::optional<FILETIME> created; };
         std::vector<Candidate> pids;
         std::vector<std::wstring> warnings;
+        // Current-user discovery is SID-filtered; process-name discovery instead matches executable names.
         if (allCurrentUser)
         {
+            // Filter by owner SID before opening candidates, avoiding attempts to inspect other accounts.
             struct ProcessList
             {
                 WTS_PROCESS_INFOW* entries = nullptr;
@@ -1431,8 +1476,11 @@ int RunProcessNameSnapshots(const std::wstring& requestedName, bool allCurrentUs
         }
 
         const bool incompleteDiscovery = allCurrentUser && !warnings.empty();
+        // Keep valid contributions from current-user processes even when another process has an
+        // unavailable metric. Process-name snapshots remain all-or-nothing for each metric.
         std::array<std::optional<std::uint64_t>, 11> totals;
-        totals.fill(0);
+        std::array<bool, 11> unavailable{};
+        bool partialMeasurements = false;
         std::wostringstream details;
         size_t successes = 0;
         embeddedExpectedExecutable = allCurrentUser ? L"" : name;
@@ -1452,7 +1500,7 @@ int RunProcessNameSnapshots(const std::wstring& requestedName, bool allCurrentUs
             embeddedOutputCapture = nullptr;
             if (result != 0 && result != 2)
             {
-                if (!allCurrentUser) totals.fill(std::nullopt);
+                if (!allCurrentUser) unavailable.fill(true);
                 warnings.push_back(L"PID " + pidText + L": " + embeddedLastError);
                 continue;
             }
@@ -1468,11 +1516,22 @@ int RunProcessNameSnapshots(const std::wstring& requestedName, bool allCurrentUs
             }
             for (size_t i = 0; i < totals.size(); ++i)
             {
-                if (!totals[i] || !embeddedMeasurements.values[i])
-                    totals[i] = std::nullopt;
+                if (!embeddedMeasurements.values[i])
+                {
+                    if (allCurrentUser)
+                        partialMeasurements = true;
+                    else
+                        unavailable[i] = true;
+                    continue;
+                }
+                if (unavailable[i])
+                    continue;
+                if (!totals[i])
+                    totals[i] = embeddedMeasurements.values[i];
                 else if (*totals[i] > (std::numeric_limits<std::uint64_t>::max)() - *embeddedMeasurements.values[i])
                 {
                     totals[i] = std::nullopt;
+                    unavailable[i] = true;
                     warnings.push_back(L"A total exceeded the supported numeric range.");
                 }
                 else
@@ -1489,11 +1548,17 @@ int RunProcessNameSnapshots(const std::wstring& requestedName, bool allCurrentUs
             PrintConsole(message);
             return 1;
         }
+        // Current-user reports can show partial sums; process-name reports require every matching instance.
         if (successes != pids.size())
             warnings.push_back(allCurrentUser ? L"One or more current-user processes could not be inspected; totals include only successful inspections." :
                 L"One or more matched processes could not be inspected; aggregate values are unavailable.");
+        for (size_t i = 0; i < totals.size(); ++i)
+            if (unavailable[i])
+                totals[i] = std::nullopt;
         if (incompleteDiscovery)
             warnings.push_back(L"Some current-user processes could not be queried and were excluded; totals are partial.");
+        if (partialMeasurements)
+            warnings.push_back(L"Some measurements were unavailable for one or more current-user processes; available values were included and affected totals are partial.");
         for (size_t i = 0; i < totals.size(); ++i)
             if (!totals[i])
             {

@@ -24,6 +24,8 @@
 #pragma comment(lib, "Dwmapi.lib")
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
+// Compile the inspector into this executable and rename its entry point so GUI workers
+// can call it in-process for aggregate snapshots as well as launch the GUI in worker mode.
 std::wstring inspectorOutputDirectory;
 #define MEMINSPUI_EMBEDDED
 #define wmain MemoryInspectorMain
@@ -111,6 +113,7 @@ namespace
         MessageBoxW(window, message.c_str(), L"Memory Inspector", MB_OK | MB_ICONERROR);
     }
 
+    // Each GUI run gets a GUID-named report directory; exports stay isolated from other sessions.
     bool EnsureSessionDirectory(HWND window, const std::wstring& executable)
     {
         if (!sessionDirectory.empty()) return true;
@@ -192,6 +195,7 @@ namespace
                     [](wchar_t c) { return c >= L'0' && c <= L'9'; });
             const bool csv = namedCsv || (name.compare(0, 8, L"Modules_") == 0 && name.size() > 12 && name.compare(name.size() - 4, 4, L".csv") == 0);
             const bool staged = (name.compare(0, 23, L".MemoryInspectorReport_") == 0 || name.compare(0, 24, L".MemoryInspectorModules_") == 0) && name.size() > 4 && name.compare(name.size() - 4, 4, L".tmp") == 0;
+            // Delete only recognized session exports; never follow links or remove unexpected items.
             if ((data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) || (!report && !totalReport && !csv && !staged))
             {
                 ShowError(window, L"Unexpected item in the session report folder; it will not be deleted:\n" + sessionDirectory + name);
@@ -266,6 +270,7 @@ namespace
         return true;
     }
 
+    // Ask whether to preserve reports, then clean only the files validated by SessionFiles.
     bool FinishSession(HWND window)
     {
         std::vector<std::wstring> reports, temporary;
@@ -303,6 +308,7 @@ namespace
         for (const auto& item : summary) SetWindowTextW(item.value, L"Not available");
     }
 
+    // Extract the first per-process or aggregate Memory Usage section for the summary cards.
     bool UpdateSummary(const std::wstring& report)
     {
         const std::wstring heading = L"Memory Usage\n------------\n";
@@ -354,6 +360,7 @@ namespace
 
     void SetRunning(bool running);
 
+    // Keep source choice, radio checks, and enabled inputs synchronized as one UI state.
     void SetSource(InspectionSource source)
     {
         inspectionSource = source;
@@ -415,6 +422,8 @@ namespace
         else if (CommDlgExtendedError()) ShowError(window, L"The file selection dialog could not be opened.");
     }
 
+    // Validate the selected source, optionally launch its target, then start a separate worker
+    // whose stdout/stderr pipe carries the inspection report back to this window.
     void StartInspection(HWND window)
     {
         const std::wstring targetPath = Text(targetEdit);
@@ -452,6 +461,7 @@ namespace
             CloseHandle(readPipe); CloseHandle(writePipe);
             ShowError(window, ErrorMessage(L"SetHandleInformation failed", error)); return;
         }
+        // Launch a selected target separately; the inspector worker attaches to its PID afterward.
         if (inspectionSource == InspectionSource::Executable)
         {
             std::vector<wchar_t> fullPath(32768);
@@ -500,6 +510,7 @@ namespace
         startup.hStdOutput = writePipe;
         startup.hStdError = writePipe;
         PROCESS_INFORMATION process = {};
+        // The pipe's read handle was made non-inheritable above; the worker writes its report through the inherited write handle.
         const BOOL started = CreateProcessW(path.c_str(), mutableCommand.data(), nullptr, nullptr,
             TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
         const DWORD error = started ? ERROR_SUCCESS : GetLastError();
@@ -541,6 +552,7 @@ namespace
         }
     }
 
+    // Drain output in bounded chunks so a verbose inspection cannot monopolize the UI thread.
     void PollInspection(HWND window)
     {
         DWORD available = 0;
@@ -574,6 +586,7 @@ namespace
             capturedOutput.append(buffer, read);
             remaining -= read;
         }
+        // Defer final report parsing until buffered pipe output has been drained on a later timer tick.
         if (available > 262144) return;
         const DWORD wait = WaitForSingleObject(inspectorProcess, 0);
         if (wait == WAIT_TIMEOUT) return;
@@ -694,6 +707,7 @@ namespace
         RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
     }
 
+    // A missing value intentionally means System; malformed or unreadable settings are surfaced.
     void LoadThemePreference(HWND window)
     {
         DWORD value = 0;
@@ -767,6 +781,7 @@ namespace
             DEFAULT_PITCH | FF_DONTCARE, face);
     }
 
+    // Resolve the effective palette from the saved preference, Windows app theme, and high contrast.
     void ApplyTheme(HWND window)
     {
         HIGHCONTRASTW contrast = { sizeof(contrast) };
@@ -811,17 +826,24 @@ namespace
         ThemeWindowControls(window);
     }
 
+    // (Re)creates every named font at the current DPI. Shared by first-time initialization and
+    // by DPI-change handling so the font set and sizes only need to be maintained in one place.
+    void CreateAppFonts()
+    {
+        bodyFont = MakeFont(9, FW_NORMAL, L"Segoe UI", windowDpi);
+        headingFont = MakeFont(10, FW_SEMIBOLD, L"Segoe UI", windowDpi);
+        titleFont = MakeFont(17, FW_SEMIBOLD, L"Segoe UI", windowDpi);
+        valueFont = MakeFont(11, FW_SEMIBOLD, L"Segoe UI", windowDpi);
+        reportFont = MakeFont(9, FW_NORMAL, L"Consolas", windowDpi);
+    }
+
     void InitializeAppearance(HWND window)
     {
         LoadThemePreference(window);
         ApplyTheme(window);
         windowDpi = GetDpiForWindow(window);
         if (!windowDpi) windowDpi = 96;
-        bodyFont = MakeFont(9, FW_NORMAL, L"Segoe UI", windowDpi);
-        headingFont = MakeFont(10, FW_SEMIBOLD, L"Segoe UI", windowDpi);
-        titleFont = MakeFont(17, FW_SEMIBOLD, L"Segoe UI", windowDpi);
-        valueFont = MakeFont(11, FW_SEMIBOLD, L"Segoe UI", windowDpi);
-        reportFont = MakeFont(9, FW_NORMAL, L"Consolas", windowDpi);
+        CreateAppFonts();
     }
 
     void UseFont(HWND control, HFONT font)
@@ -847,11 +869,7 @@ namespace
     {
         HFONT oldBody = bodyFont, oldHeading = headingFont, oldTitle = titleFont;
         HFONT oldValue = valueFont, oldReport = reportFont;
-        bodyFont = MakeFont(9, FW_NORMAL, L"Segoe UI", windowDpi);
-        headingFont = MakeFont(10, FW_SEMIBOLD, L"Segoe UI", windowDpi);
-        titleFont = MakeFont(17, FW_SEMIBOLD, L"Segoe UI", windowDpi);
-        valueFont = MakeFont(11, FW_SEMIBOLD, L"Segoe UI", windowDpi);
-        reportFont = MakeFont(9, FW_NORMAL, L"Consolas", windowDpi);
+        CreateAppFonts();
         HWND bodyControls[] = { subtitleLabel, sourceGroup, sourceExecutableRadio, sourcePidRadio, sourceNameRadio,
             sourceCurrentUserRadio, targetEdit, targetBrowseButton, pidEdit, nameEdit, modeLabel, modeCombo, minutesLabel, minutesEdit,
             statusText, warningsButton };
@@ -878,21 +896,38 @@ namespace
         SendMessageW(minutesEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(margin, margin));
     }
 
+    // Reflow the summary cards to fit the window width and keep the remaining content scrollable.
     void LayoutControls(HWND window)
     {
+        // Responsive breakpoints (in unscaled logical pixels) that decide how many summary-card
+        // columns fit side by side, and when the source-selection controls switch to compact mode.
+        constexpr int kWideLayoutMinWidth = 900;
+        constexpr int kMediumLayoutMinWidth = 620;
+        constexpr int kCompactLayoutMaxWidth = 600;
+        // Vertical spacing used when stacking the summary cards and the sections below them;
+        // these three values are chained (each depends on the previous), so they are named here
+        // instead of left as inline literals to make that dependency visible.
+        constexpr int kSummaryCardRowHeight = 70;
+        constexpr int kCardsTopOffsetFromSummary = 28;
+        constexpr int kReportTopGapAfterCards = 4;
+        constexpr int kOutputTopGapAfterReportHeading = 27;
+        constexpr int kOutputMinHeight = 150;
+        constexpr int kBottomReserveBelowOutput = 55;
+        constexpr int kFooterHeightFromBottom = 43;
         RECT client;
         GetClientRect(window, &client);
         const int width = client.right, height = client.bottom;
         const int margin = Scale(24), gap = Scale(10);
         const int contentWidth = (std::max)(width - 2 * margin, Scale(100));
-        const int columns = contentWidth >= Scale(900) ? 3 : contentWidth >= Scale(620) ? 2 : 1;
+            const int columns = contentWidth >= Scale(kWideLayoutMinWidth) ? 3 :
+                contentWidth >= Scale(kMediumLayoutMinWidth) ? 2 : 1;
         const int rows = (static_cast<int>(_countof(summary)) + columns - 1) / columns;
-        const bool compact = contentWidth < Scale(600);
+        const bool compact = contentWidth < Scale(kCompactLayoutMaxWidth);
         const int summaryTop = compact ? 436 : 396;
-        const int cardsTop = summaryTop + 28;
-        const int reportTop = cardsTop + rows * 70 + 4;
-        const int outputTop = reportTop + 27;
-        const int desiredBottom = Scale(outputTop + 150 + 55);
+        const int cardsTop = summaryTop + kCardsTopOffsetFromSummary;
+        const int reportTop = cardsTop + rows * kSummaryCardRowHeight + kReportTopGapAfterCards;
+        const int outputTop = reportTop + kOutputTopGapAfterReportHeading;
+        const int desiredBottom = Scale(outputTop + kOutputMinHeight + kBottomReserveBelowOutput);
         contentHeight = (std::max)(height, desiredBottom);
         SCROLLINFO info = { sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS };
         info.nMin = 0;
@@ -927,14 +962,15 @@ namespace
         for (size_t i = 0; i < _countof(summary); ++i)
         {
             const int x = margin + static_cast<int>(i % columns) * (boxWidth + gap);
-            const int y = Scale(cardsTop + static_cast<int>(i / columns) * 70);
+            const int y = Scale(cardsTop + static_cast<int>(i / columns) * kSummaryCardRowHeight);
             place(summary[i].box, x, y, boxWidth, Scale(64));
             place(summary[i].label, x + Scale(10), y + Scale(5), boxWidth - Scale(20), Scale(32));
             place(summary[i].value, x + Scale(10), y + Scale(39), boxWidth - Scale(20), Scale(21));
         }
         place(reportHeading, margin, Scale(reportTop), contentWidth, Scale(23));
-        const int footer = contentHeight - Scale(43);
-        place(outputEdit, margin, Scale(outputTop), contentWidth, (std::max)(Scale(150), footer - Scale(outputTop) - Scale(12)));
+        const int footer = contentHeight - Scale(kFooterHeightFromBottom);
+        place(outputEdit, margin, Scale(outputTop), contentWidth,
+            (std::max)(Scale(kOutputMinHeight), footer - Scale(outputTop) - Scale(12)));
         place(statusText, margin, footer + Scale(5), (std::max)(contentWidth - Scale(150), Scale(10)), Scale(24));
         place(warningsButton, width - margin - Scale(130), footer, Scale(130), Scale(30));
     }
@@ -993,6 +1029,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
         MessageBoxW(nullptr, L"Could not parse the application command line.", L"Memory Inspector", MB_OK | MB_ICONERROR);
         return 1;
     }
+    // Worker mode runs before GUI initialization: the parent launches this same executable
+    // with an isolated report directory and either a single-target or aggregate request.
     if (argc > 1 && wcscmp(argv[1], L"--memory-inspector-worker") == 0)
     {
         if (argc < 3)
@@ -1123,6 +1161,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
     {
     case WM_CREATE:
         {
+            // Initialize theme resources first, then create the window's controls using that palette.
             INITCOMMONCONTROLSEX controls = { sizeof(controls), ICC_PROGRESS_CLASS };
             if (!InitCommonControlsEx(&controls))
             {
@@ -1251,6 +1290,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         if (wParam == PollTimer && inspectorProcess) PollInspection(hWnd);
         return 0;
     case WM_CLOSE:
+        // Stop an active worker only after confirmation, then apply the normal report-save flow.
         if (inspectorProcess)
         {
             if (MessageBoxW(hWnd, L"An inspection is running. Stop the inspector and close? The current export may be incomplete.",
